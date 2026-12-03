@@ -1,0 +1,828 @@
+diff --git a/tests/dvcc_multi_allocation_test.py b/tests/dvcc_multi_allocation_test.py
+new file mode 100644
+index 0000000..c24d263
+--- /dev/null
++++ b/tests/dvcc_multi_allocation_test.py
+@@ -0,0 +1,402 @@
++#!/usr/bin/env python3
++""" DVCC integration tests for aggregate charge allocation over two
++    independent VE.Bus systems. Uses the stock systemcalc mocks. """
++
++# This adapts sys.path to include all relevant packages
++import context
++
++# our own packages
++from base import TestSystemCalcBase
++
++# Monkey patching for unit tests
++import patches
++
++from delegates.multichargeallocation import SETTLE_S, LOST_RESERVE_S, MARGIN_A
++
++PRIMARY = 'com.victronenergy.vebus.ttyO1'
++SECONDARY = 'com.victronenergy.vebus.ttyUSB0'
++BATTERY = 'com.victronenergy.battery.socketcan_can1'
++MPPT = 'com.victronenergy.solarcharger.ttyO2'
++BOL_CCL = '/BatteryOperationalLimits/MaxChargeCurrent'
++
++
++def vebus_values(instance, connection, dc=0.0, ac=1):
++	return {
++		'/Ac/ActiveIn/L1/P': 0,
++		'/Ac/ActiveIn/ActiveInput': 0,
++		'/Ac/ActiveIn/Connected': ac,
++		'/Ac/Out/L1/P': 100,
++		'/Dc/0/Voltage': 53.0,
++		'/Dc/0/Current': dc,
++		'/Dc/0/MaxChargeCurrent': 140,
++		'/DeviceInstance': instance,
++		'/Devices/Bms/Version': None,
++		'/Soc': 80,
++		'/State': 3,
++		'/BatteryOperationalLimits/MaxChargeVoltage': None,
++		'/BatteryOperationalLimits/MaxChargeCurrent': None,
++		'/BatteryOperationalLimits/MaxDischargeCurrent': None,
++		'/BatteryOperationalLimits/BatteryLowVoltage': None,
++		'/Bms/AllowToCharge': 1,
++		'/Bms/BmsType': 0,
++		'/FirmwareFeatures/BolFrame': 1,
++		'/FirmwareVersion': 0x557,
++		'/Interfaces/Mk2/ProductName': 'MK3',
++		'/Interfaces/Mk2/Connection': connection,
++	}
++
++
++class TestDvccMultiAllocation(TestSystemCalcBase):
++	def __init__(self, methodName='runTest'):
++		TestSystemCalcBase.__init__(self, methodName)
++
++	def setUp(self):
++		TestSystemCalcBase.setUp(self)
++		from delegates.multi import Multi
++		Multi.instance.has_onboard_mkx = True
++		self._add_device(PRIMARY, vebus_values(276, '/dev/ttyS4'), product_name='MultiPlus-II')
++		self._add_device(SECONDARY, vebus_values(288, '/dev/ttyUSB0'), product_name='MultiPlus-II')
++		self._add_device('com.victronenergy.settings', values={
++			'/Settings/SystemSetup/AcInput1': 1,
++			'/Settings/SystemSetup/AcInput2': 0,
++		})
++		self._set_setting('/Settings/Services/Bol', 1)
++		self._set_setting('/Settings/SystemSetup/DvccControlAllMultis', 1)
++		self.dvcc = self._system_calc._delegates_by_name()['Dvcc'] \
++			if hasattr(self._system_calc, '_delegates_by_name') else \
++			[d for d in self._system_calc._modules if type(d).__name__ == 'Dvcc'][0]
++
++	def add_battery(self, ccl=100, dcl=200):
++		self._add_device(BATTERY, product_name='Seplos', values={
++			'/Dc/0/Voltage': 53.0,
++			'/Dc/0/Current': 10,
++			'/Dc/0/Power': 530,
++			'/Soc': 80,
++			'/DeviceInstance': 512,
++			'/ProductId': 0xB007,
++			'/Info/BatteryLowVoltage': 46,
++			'/Info/MaxChargeCurrent': ccl,
++			'/Info/MaxChargeVoltage': 57.2,
++			'/Info/MaxDischargeCurrent': dcl})
++
++	def add_mppt(self, current=0.0, bms_present=0):
++		self._add_device(MPPT, {
++			'/State': 3,
++			'/Settings/ChargeCurrentLimit': 70,
++			'/Settings/BmsPresent': bms_present,
++			'/Link/NetworkMode': 0,
++			'/Link/ChargeVoltage': None,
++			'/Link/ChargeCurrent': None,
++			'/Link/VoltageSense': None,
++			'/Dc/0/Voltage': 53.0,
++			'/Dc/0/Current': current,
++			'/FirmwareVersion': 0x0129},
++			connection='VE.Direct')
++
++	def bol(self):
++		return (self._monitor.get_value(PRIMARY, BOL_CCL),
++			self._monitor.get_value(SECONDARY, BOL_CCL))
++
++	def cycle(self, seconds=3):
++		self._update_values(interval=seconds * 1000)
++
++	def settle(self):
++		self.cycle(SETTLE_S + 6)
++
++	# ------------------------------------------------------------------
++	def test_two_multis_share_budget(self):
++		self.add_battery(ccl=100)
++		self.cycle()
++		b = 100 - MARGIN_A
++		self.assertEqual(self.bol(), (b // 2, b // 2))
++		self.assertLessEqual(sum(self.bol()), 100)
++		# Everything else as stock: CVL to both, DCL to both, low voltage
++		# to primary only, primary RAM limit raised to at least the remainder.
++		self._check_external_values({
++			PRIMARY: {
++				'/BatteryOperationalLimits/MaxChargeVoltage': 57.2,
++				'/BatteryOperationalLimits/MaxDischargeCurrent': 200,
++				'/BatteryOperationalLimits/BatteryLowVoltage': 46,
++				'/Dc/0/MaxChargeCurrent': 140},
++			SECONDARY: {
++				'/BatteryOperationalLimits/MaxChargeVoltage': 57.2,
++				'/BatteryOperationalLimits/MaxDischargeCurrent': 200,
++				'/BatteryOperationalLimits/BatteryLowVoltage': None,
++				'/Dc/0/MaxChargeCurrent': 140}})
++		self._check_values({
++			'/Dvcc/MultiAllocation/State': 1,
++			'/Dvcc/MultiAllocation/Budget': b,
++			'/Dvcc/MultiAllocation/Allocated': 2 * (b // 2),
++			'/Dvcc/MultiAllocation/Eligible': 2,
++			'/Dvcc/MultiAllocation/Version': 1,
++			'/Control/BmsParameters': 1})
++
++	def test_mode_off_restores_stock_duplication(self):
++		self._set_setting('/Settings/DvccMultiAllocation/Mode', 0)
++		self.add_battery(ccl=100)
++		self.cycle()
++		self.assertEqual(self.bol(), (100, 100))
++		self._check_values({'/Dvcc/MultiAllocation/State': 0,
++			'/Dvcc/MultiAllocation/Budget': None})
++
++	def test_secondary_control_off_is_stock(self):
++		self._set_setting('/Settings/SystemSetup/DvccControlAllMultis', 0)
++		self.add_battery(ccl=100)
++		self.cycle()
++		self.assertEqual(self.bol(), (100, None))
++
++	def test_single_multi_is_stock(self):
++		self._remove_device(SECONDARY)
++		self.add_battery(ccl=100)
++		self.cycle()
++		self.assertEqual(self._monitor.get_value(PRIMARY, BOL_CCL), 100)
++		self._check_values({'/Dvcc/MultiAllocation/State': 0})
++
++	def test_margin_setting(self):
++		self._set_setting('/Settings/DvccMultiAllocation/MarginCurrent', 10)
++		self.add_battery(ccl=100)
++		self.cycle()
++		self.assertEqual(self.bol(), (45, 45))
++
++	def test_ccl_above_combined_capacity(self):
++		self.add_battery(ccl=600)
++		self.cycle()
++		self.assertEqual(self.bol(), (140, 140))
++
++	def test_unequal_charger_capacity(self):
++		self._monitor.set_value(SECONDARY, '/Dc/0/MaxChargeCurrent', 40)
++		self.add_battery(ccl=165)
++		self.settle()
++		self.assertEqual(self.bol(), (120, 40))
++
++	def test_secondary_without_ac_gives_budget_to_primary(self):
++		self.add_battery(ccl=100)
++		self.cycle()
++		self._monitor.set_value(SECONDARY, '/Ac/ActiveIn/Connected', 0)
++		self.cycle()
++		self.assertEqual(self.bol(), (47, 0))     # reduce first
++		self.settle()
++		self.assertEqual(self.bol(), (95, 0))     # then transfer
++
++	def test_both_without_ac(self):
++		self._monitor.set_value(PRIMARY, '/Ac/ActiveIn/Connected', 0)
++		self._monitor.set_value(SECONDARY, '/Ac/ActiveIn/Connected', 0)
++		self.add_battery(ccl=100)
++		self.cycle()
++		self.assertEqual(self.bol(), (0, 0))
++
++	def test_inverting_secondary_with_primary_charging(self):
++		""" Simultaneous charge and discharge: the inverting unit gets no
++		    share; its load is not credited to the charger (conservative). """
++		self.add_battery(ccl=100)
++		self._monitor.set_value(SECONDARY, '/Ac/ActiveIn/Connected', 0)
++		self._monitor.set_value(SECONDARY, '/Dc/0/Current', -40)
++		self.settle()
++		self.assertEqual(self.bol(), (95, 0))
++
++	def test_mppt_contribution_is_subtracted(self):
++		self.add_mppt(current=30)
++		self.add_battery(ccl=100)
++		self.cycle(30)  # let the stock solar current filter settle
++		p, s = self.bol()
++		self.assertEqual(p, s)
++		self.assertEqual(p + s, 2 * ((100 - 30 - MARGIN_A) // 2))
++
++	def test_rapidly_changing_solar(self):
++		self.add_mppt(current=0)
++		self.add_battery(ccl=100)
++		self.cycle(30)
++		self._monitor.set_value(MPPT, '/Dc/0/Current', 60)
++		for _ in range(20):
++			self.cycle()
++			# Multis plus the smoothed solar current never exceed the CCL.
++			solar = self.dvcc._chargesystem.smoothed_current
++			self.assertLessEqual(sum(self.bol()) + solar, 100 + 1e-6)
++
++	def test_measured_dc_system_is_added_as_in_stock(self):
++		self._add_device('com.victronenergy.dcsystem.ttyO4', {'/Dc/0/Power': 530.0})
++		self.add_battery(ccl=100)
++		self.cycle(30)
++		self.assertEqual(sum(self.bol()), 2 * ((110 - MARGIN_A) // 2))
++
++	def test_zero_ccl(self):
++		self.add_battery(ccl=100)
++		self.cycle()
++		self._monitor.set_value(BATTERY, '/Info/MaxChargeCurrent', 0)
++		self.assertEqual(self.bol(), (0, 0))      # event path, before the timer
++		self.cycle()
++		self.assertEqual(self.bol(), (0, 0))
++
++	def test_falling_ccl_is_applied_between_cycles(self):
++		self.add_battery(ccl=100)
++		self.settle()
++		self._monitor.set_value(BATTERY, '/Info/MaxChargeCurrent', 60)
++		self.assertEqual(self.bol(), (27, 27))    # (60 - 5) // 2, no timer tick
++		self._monitor.set_value(BATTERY, '/Info/MaxChargeCurrent', 58)
++		self.assertEqual(self.bol(), (26, 26))    # 54 scaled to 53, floored
++		self.cycle()
++		self.assertEqual(self.bol(), (26, 26))    # regular cycle: (58-5)//2
++
++	def test_rising_ccl_waits_for_cycle_and_settle(self):
++		self.add_battery(ccl=100)
++		self.settle()
++		self._monitor.set_value(BATTERY, '/Info/MaxChargeCurrent', 40)
++		self.assertEqual(self.bol(), (17, 17))
++		self._monitor.set_value(BATTERY, '/Info/MaxChargeCurrent', 100)
++		self.assertEqual(self.bol(), (17, 17))    # no increase on the event path
++		self.cycle()
++		self.assertEqual(self.bol(), (17, 17))    # recent higher command still settling
++		self.settle()
++		self.assertEqual(self.bol(), (47, 47))
++
++	def test_rapidly_decreasing_ccl_sequence(self):
++		self.add_battery(ccl=120)
++		self.settle()
++		for ccl in (110, 95, 70, 52, 30, 12, 0):
++			self._monitor.set_value(BATTERY, '/Info/MaxChargeCurrent', ccl)
++			self.assertLessEqual(sum(self.bol()), max(0, ccl - MARGIN_A))
++			self.cycle(1)
++			self.assertLessEqual(sum(self.bol()), max(0, ccl - MARGIN_A))
++
++	def test_invalid_ccl_is_zero(self):
++		self.add_battery(ccl=100)
++		self.cycle()
++		self._monitor.set_value(BATTERY, '/Info/MaxChargeCurrent', None)
++		self.cycle()
++		self.assertEqual(self.bol(), (0, 0))
++
++	def test_bms_lost_writes_zero_once_and_keeps_discharge_limits(self):
++		self.add_mppt(current=0, bms_present=1)
++		self.add_battery(ccl=100)
++		self.settle()
++		self._remove_device(BATTERY)
++		self.cycle()
++		self.assertEqual(self.bol(), (0, 0))
++		self._check_external_values({
++			PRIMARY: {'/BatteryOperationalLimits/MaxDischargeCurrent': 200},
++			SECONDARY: {'/BatteryOperationalLimits/MaxDischargeCurrent': 200}})
++		self._check_values({'/Dvcc/MultiAllocation/State': 2})
++		# One shot only: the stock BMS-loss path stops refreshing so that the
++		# Multis' own BOL timeout can act.
++		self._monitor.set_value(PRIMARY, BOL_CCL, 33)
++		self.cycle(30)
++		self.assertEqual(self._monitor.get_value(PRIMARY, BOL_CCL), 33)
++		# BMS returns: normal allocation resumes.
++		self.add_battery(ccl=100)
++		self.settle()
++		self.assertEqual(self.bol(), (47, 47))
++
++	def test_secondary_disappears_and_reappears(self):
++		self.add_battery(ccl=100)
++		self.settle()
++		self._remove_device(SECONDARY)
++		self.cycle()
++		# Its last command stays reserved: primary may only take the
++		# rounding remainder (95 - 47).
++		self.assertEqual(self._monitor.get_value(PRIMARY, BOL_CCL), 48)
++		self.cycle(LOST_RESERVE_S - 30)
++		self.assertEqual(self._monitor.get_value(PRIMARY, BOL_CCL), 48)
++		self.cycle(60)
++		# Reservation released; single Multi: stock behaviour.
++		self.assertEqual(self._monitor.get_value(PRIMARY, BOL_CCL), 100)
++		self._add_device(SECONDARY, vebus_values(288, '/dev/ttyUSB0'), product_name='MultiPlus-II')
++		self.cycle()
++		self.assertEqual(self.bol(), (47, 47))   # both cut at once
++
++	def test_falling_ccl_while_secondary_lost(self):
++		self.add_battery(ccl=100)
++		self.settle()
++		self._remove_device(SECONDARY)
++		self.cycle()
++		self._monitor.set_value(BATTERY, '/Info/MaxChargeCurrent', 70)
++		self.cycle()
++		# The lost unit may still be charging at its last command.
++		self.assertLessEqual(self._monitor.get_value(PRIMARY, BOL_CCL) + 47, 70 - MARGIN_A)
++
++	def test_primary_vebus_disconnected(self):
++		self.add_battery(ccl=100)
++		self.settle()
++		self._monitor.set_value(PRIMARY, '/Connected', 0)
++		self.cycle()
++		p, s = self.bol()
++		self.assertEqual(p, 0)
++		self.assertEqual(s, 48)                   # primary's 47 still reserved
++		self.cycle(LOST_RESERVE_S + 30)
++		self.assertEqual(self._monitor.get_value(SECONDARY, BOL_CCL), 95)
++
++	def test_restart_with_stock_duplicated_limits_in_force(self):
++		self._monitor.set_value(PRIMARY, BOL_CCL, 100)
++		self._monitor.set_value(SECONDARY, BOL_CCL, 100)
++		self.add_battery(ccl=100)
++		self.cycle()
++		self.assertEqual(self.bol(), (47, 47))
++
++	def test_communication_loss_and_recovery_of_secondary_link(self):
++		self.add_battery(ccl=100)
++		self.settle()
++		self._monitor.set_value(SECONDARY, '/Connected', 0)
++		self.cycle()
++		self.assertEqual(self.bol(), (48, 0))     # 47 stays reserved
++		self._monitor.set_value(SECONDARY, '/Connected', 1)
++		self.cycle()
++		p, s = self.bol()
++		self.assertLessEqual(p + s, 95)
++		self.assertIn(p, (47, 48))
++		self.settle()
++		self.assertEqual(self.bol(), (47, 47))
++
++	def test_allocator_exception_falls_back_without_stopping(self):
++		self.add_battery(ccl=100)
++		self.cycle()
++		def boom(*a, **k):
++			raise RuntimeError('injected')
++		self.dvcc._mca.allocate = boom
++		self.cycle()
++		self.assertEqual(self.bol(), (47, 47))    # equal fallback within budget
++		self._check_values({'/Dvcc/MultiAllocation/State': 3})
++		self._check_external_values({
++			PRIMARY: {'/BatteryOperationalLimits/MaxChargeVoltage': 57.2,
++				'/BatteryOperationalLimits/MaxDischargeCurrent': 200}})
++
++	def test_event_path_exception_is_contained(self):
++		self.add_battery(ccl=100)
++		self.cycle()
++		def boom(*a, **k):
++			raise RuntimeError('injected')
++		self.dvcc._mca.restrict = boom
++		self._monitor.set_value(BATTERY, '/Info/MaxChargeCurrent', 50)
++		self.cycle()
++		self.assertEqual(self.bol(), (22, 22))    # regular cycle still applies
++
++	def test_stuck_unit_over_delivery_reduces_the_other(self):
++		""" A unit that keeps charging above every recent command (BOL not
++		    applied) has its excess held out of the budget. """
++		self.add_battery(ccl=100)
++		self._monitor.set_value(PRIMARY, '/Dc/0/Current', 47)
++		self._monitor.set_value(SECONDARY, '/Dc/0/Current', 47)
++		self.settle()
++		self._monitor.set_value(BATTERY, '/Info/MaxChargeCurrent', 40)
++		self._monitor.set_value(SECONDARY, '/Dc/0/Current', 17)
++		self.cycle(SETTLE_S + 12)
++		# Primary still at 47 A: 47 - 17 - 3 = 27 A held; (35 - 27) / 2 = 4.
++		self.assertEqual(self.bol(), (4, 4))
++		self._check_values({'/Dvcc/MultiAllocation/State': 1})
++		self._monitor.set_value(PRIMARY, '/Dc/0/Current', 4)
++		self.settle()
++		self.assertEqual(self.bol(), (17, 17))
++
++	def test_failure_outside_allocator_is_contained(self):
++		""" Even a failure in the status publication or enable check must
++		    not raise into systemcalc's timer (exit_on_error would stop
++		    BOL refresh), and must not fall back to duplication. """
++		self.add_battery(ccl=100)
++		self.cycle()
++		def boom(*a, **k):
++			raise RuntimeError('injected')
++		self.dvcc._mca_publish = boom
++		self.cycle()
++		self.assertEqual(self.bol(), (47, 47))
++		self.dvcc._mca_enabled = boom
++		self.cycle()
++		self.assertEqual(self.bol(), (47, 47))
++		self._check_values({'/Dvcc/MultiAllocation/State': 3})
+diff --git a/tests/hub_test.py b/tests/hub_test.py
+index 85561ab..7dc92c1 100644
+--- a/tests/hub_test.py
++++ b/tests/hub_test.py
+@@ -2353,6 +2353,9 @@ class TestHubSystem(TestSystemCalcBase):
+ 	def test_dvcc_with_multiple_multis_1(self):
+ 		from delegates.multi import Multi
+ 		Multi.instance.has_onboard_mkx = True # Force it true
++		# DVCC multi-allocation: characterise the stock duplicated limit. The allocated split
++		# is covered by dvcc_multi_allocation_test.
++		self._set_setting('/Settings/DvccMultiAllocation/Mode', 0)
+ 
+ 		# Add another Multi
+ 		self._add_device('com.victronenergy.vebus.ttyUSB0',
+diff --git a/tests/multichargeallocation_test.py b/tests/multichargeallocation_test.py
+new file mode 100644
+index 0000000..8222846
+--- /dev/null
++++ b/tests/multichargeallocation_test.py
+@@ -0,0 +1,376 @@
++#!/usr/bin/env python3
++""" Unit and property tests for the pure aggregate charge allocator. """
++import itertools
++import random
++import unittest
++
++# This adapts sys.path to include all relevant packages
++import context
++
++from delegates.multichargeallocation import (MultiChargeAllocator, UnitView, OVERDELIVERY_TOL_A,
++	SETTLE_S, LOST_RESERVE_S, DONATE_AFTER_S)
++
++P, S = 'vebus.ttyS4', 'vebus.ttyUSB0'
++
++
++def view(service, connected=True, ac=1, dc=None, bol=None, ram=140):
++	return UnitView(service, connected=connected, ac_connected=ac,
++		dc_current=dc, bol=bol, ram_limit=ram)
++
++
++def both(dc1=None, dc2=None, ac1=1, ac2=1, ram1=140, ram2=140, bol1=None, bol2=None):
++	return [view(P, ac=ac1, dc=dc1, ram=ram1, bol=bol1),
++		view(S, ac=ac2, dc=dc2, ram=ram2, bol=bol2)]
++
++
++class AllocatorTestBase(unittest.TestCase):
++	def setUp(self):
++		self.a = MultiChargeAllocator(margin_a=0)
++		self.t = 0
++
++	def step(self, remainder, views, dt=3):
++		self.t += dt
++		return self.a.allocate(self.t, remainder, views)
++
++	def settle(self, remainder, views, seconds=SETTLE_S + 6):
++		out = None
++		for _ in range(0, seconds, 3):
++			out = self.step(remainder, views)
++		return out
++
++	def plant(self, remainder, capability, seconds, ac=(1, 1)):
++		""" Closed loop: each unit charges at min(its command, what it can
++		    take). Returns the last commands. """
++		out = {P: 0, S: 0}
++		for _ in range(0, seconds, 3):
++			vs = [view(P, ac=ac[0], dc=min(out.get(P, 0), capability[0])),
++				view(S, ac=ac[1], dc=min(out.get(S, 0), capability[1]))]
++			out = self.step(remainder, vs)
++		return out
++
++
++class TestBudget(AllocatorTestBase):
++	def test_margin(self):
++		a = MultiChargeAllocator(margin_a=5, margin_fraction=0.02)
++		self.assertEqual(a.budget_for(100), 93)
++		self.assertEqual(a.budget_for(4), 0)
++		self.assertEqual(a.budget_for(0), 0)
++		self.assertEqual(a.budget_for(-10), 0)
++
++	def test_invalid_remainder_is_zero(self):
++		for bad in (None, float('nan'), float('inf'), True, '50'):
++			self.assertEqual(self.a.budget_for(bad), 0, bad)
++			self.assertEqual(self.a.allocate(0, bad, both()), {P: 0, S: 0})
++
++
++class TestSplit(AllocatorTestBase):
++	def test_two_units_equal(self):
++		self.assertEqual(self.step(100, both()), {P: 50, S: 50})
++
++	def test_odd_budget_rounds_down(self):
++		self.assertEqual(sum(self.step(101, both()).values()), 100)
++
++	def test_one_unit_only(self):
++		self.assertEqual(self.step(100, [view(P)]), {P: 100})
++
++	def test_ccl_above_combined_capacity(self):
++		self.assertEqual(self.step(600, both()), {P: 140, S: 140})
++
++	def test_ccl_below_individual_capacity(self):
++		self.assertEqual(self.step(60, both()), {P: 30, S: 30})
++
++	def test_unequal_charger_capacity(self):
++		# Unit 2 configured to 50 A: its unused share goes to unit 1.
++		out = self.step(160, both(ram2=50))
++		self.assertEqual(out, {P: 110, S: 50})
++
++	def test_unknown_capacity_is_uncapped(self):
++		out = self.step(100, both(ram1=None, ram2=None))
++		self.assertEqual(out, {P: 50, S: 50})
++
++	def test_zero_ccl(self):
++		self.settle(100, both())
++		self.assertEqual(self.step(0, both()), {P: 0, S: 0})
++
++
++class TestEligibility(AllocatorTestBase):
++	def test_ac_disconnected_unit_gets_nothing(self):
++		self.assertEqual(self.step(100, both(ac2=0)), {P: 100, S: 0})
++
++	def test_both_unavailable(self):
++		self.assertEqual(self.step(100, both(ac1=0, ac2=0)), {P: 0, S: 0})
++
++	def test_charging_unit_counts_even_if_ac_reports_disconnected(self):
++		out = self.step(100, both(ac2=0, dc2=20))
++		self.assertEqual(out, {P: 50, S: 50})
++
++	def test_unknown_ac_state_counts_as_eligible(self):
++		out = self.step(100, both(ac2=None))
++		self.assertEqual(out, {P: 50, S: 50})
++
++	def test_vebus_disconnected_unit_written_zero(self):
++		views = [view(P), view(S, connected=False)]
++		self.assertEqual(self.step(100, views)[S], 0)
++
++
++class TestTransfer(AllocatorTestBase):
++	def test_reduction_before_increase(self):
++		""" Unit 2 loses AC: its share goes to unit 1 only after unit 2's
++		    reduction had time to take effect. """
++		self.settle(100, both())
++		out = self.step(100, both(ac2=0))
++		self.assertEqual(out, {P: 50, S: 0})
++		# Sum of possibly active limits never exceeds the budget.
++		for _ in range(SETTLE_S // 3 - 1):
++			out = self.step(100, both(ac2=0))
++			self.assertEqual(out[P], 50)
++		out = self.settle(100, both(ac2=0))
++		self.assertEqual(out, {P: 100, S: 0})
++
++	def test_unit_joining_is_admitted_after_other_reduces(self):
++		self.settle(100, both(ac2=0))
++		out = self.step(100, both())
++		# Unit 1 is cut to its share at once; unit 2 waits.
++		self.assertEqual(out, {P: 50, S: 0})
++		out = self.settle(100, both())
++		self.assertEqual(out, {P: 50, S: 50})
++
++	def test_budget_growth_shared_immediately(self):
++		self.settle(60, both())
++		self.assertEqual(self.step(100, both()), {P: 50, S: 50})
++
++	def test_budget_rebound_after_fall_waits_for_settle(self):
++		self.settle(100, both())
++		self.step(40, both())
++		out = self.step(100, both())
++		self.assertEqual(out, {P: 20, S: 20})
++		self.assertEqual(self.settle(100, both()), {P: 50, S: 50})
++
++	def test_competing_writer_readback_blocks_increase(self):
++		self.settle(60, both(ac2=0))
++		# Someone else holds unit 2's BOL at 80 A.
++		out = self.settle(100, both(bol2=80, ac2=0))
++		self.assertLessEqual(out[P], 20)
++		self.assertGreater(self.a.status()['held'], 0)
++
++
++class TestLostAndRestart(AllocatorTestBase):
++	def test_lost_unit_keeps_reservation(self):
++		self.settle(100, both())
++		out = self.step(100, [view(P)])           # unit 2 vanished
++		self.assertEqual(out, {P: 50})
++		out = self.settle(100, [view(P)], seconds=LOST_RESERVE_S - 30)
++		self.assertEqual(out, {P: 50})
++		out = self.settle(100, [view(P)], seconds=60)
++		self.assertEqual(out, {P: 100})
++
++	def test_lost_unit_reservation_reduces_other_on_falling_budget(self):
++		self.settle(100, both())
++		self.step(100, [view(P)])
++		out = self.step(70, [view(P)])
++		self.assertEqual(out, {P: 20})          # 70 - 50 reserved
++
++	def test_reappearing_unit_assumed_at_its_ram_limit(self):
++		self.settle(100, both())
++		self.settle(100, [view(P)], seconds=LOST_RESERVE_S + 30)
++		out = self.step(100, both())
++		self.assertEqual(out, {P: 50, S: 50})   # both restricted at once
++		self.assertGreaterEqual(self.a.status()['units'][S]['exposure'], 140)
++
++	def test_startup_from_duplicated_stock_bol(self):
++		""" First cycle after a restart: both Multis still hold the stock
++		    duplicated value. Both are cut at once. """
++		out = self.step(100, both(bol1=100, bol2=100))
++		self.assertEqual(out, {P: 50, S: 50})
++
++	def test_startup_unknown_everything(self):
++		out = self.step(100, both(ram1=None, ram2=None))
++		self.assertEqual(out, {P: 50, S: 50})
++
++	def test_clock_going_backwards(self):
++		self.settle(100, both())
++		self.t -= 1000
++		out = self.step(100, both(ac2=0))
++		self.assertEqual(out, {P: 50, S: 0})
++
++
++class TestDonation(AllocatorTestBase):
++	def test_inhibited_unit_donates_after_delay_and_reclaims(self):
++		# Unit 2's charger is inhibited (AC connected, takes nothing).
++		out = self.plant(100, (140, 0), 12)
++		self.assertEqual(out, {P: 50, S: 50})
++		out = self.plant(100, (140, 0), DONATE_AFTER_S + SETTLE_S + 30)
++		self.assertEqual(out, {P: 95, S: 5})      # growth reserve kept
++		# Unit 2 is released and charges into its reserve: reclaim at once.
++		out = self.step(100, both(dc1=95, dc2=5))
++		self.assertEqual(out[P], 50)
++		self.assertEqual(out[S], 5)               # waits for unit 1 to settle
++		out = self.plant(100, (140, 140), SETTLE_S + 9)
++		self.assertEqual(out, {P: 50, S: 50})
++
++	def test_ac_limited_unit_keeps_reserve(self):
++		# Unit 2 can only take 80 A from its AC input.
++		out = self.plant(240, (140, 80), DONATE_AFTER_S + SETTLE_S + 45)
++		self.assertEqual(out[S], 92)              # ceil(80 + 15 %)
++		self.assertEqual(out[P], 140)             # capped by its charger
++
++	def test_donation_does_not_oscillate(self):
++		changes = 0
++		prev = None
++		out = {P: 0, S: 0}
++		for i in range(400):
++			cap2 = 60 + (5 if (i // 7) % 2 else -5)  # +-5 A load wobble
++			vs = [view(P, dc=min(out[P], 140)), view(S, dc=min(out[S], cap2))]
++			out = self.step(200, vs)
++			if prev is not None and out != prev:
++				changes += 1
++			prev = out
++		self.assertLess(changes, 10)
++
++	def test_no_mutual_donation_when_both_under_use(self):
++		# Battery accepts little (e.g. absorption): both units charge far
++		# below their share. Neither may cap the other for nothing.
++		out = self.settle(100, both(dc1=0, dc2=0), seconds=DONATE_AFTER_S + 120)
++		self.assertEqual(out, {P: 50, S: 50})     # margin 0 in this fixture
++		self.assertFalse(any(u['donating'] and u['target'] < 50
++			for u in self.a.status()['units'].values()))
++
++	def test_no_donation_with_single_eligible_unit(self):
++		out = self.settle(100, both(dc1=0, ac2=0), seconds=120)
++		self.assertEqual(out, {P: 100, S: 0})
++
++
++class TestOverDelivery(AllocatorTestBase):
++	def test_stuck_unit_is_compensated_by_the_other(self):
++		# Unit 1 ignores its BOL and keeps charging at 100 A.
++		out = self.settle(200, both(dc1=100, dc2=100))
++		self.assertEqual(out, {P: 100, S: 100})
++		out = self.step(100, both(dc1=100, dc2=50))
++		self.assertEqual(out, {P: 50, S: 50})
++		for _ in range(0, SETTLE_S + 6, 3):
++			out = self.step(100, both(dc1=100, dc2=min(50, out[S])))
++		# 100 - 50 - 3 A tolerance = 47 A excess held: 53 A left to share.
++		self.assertEqual(out[S], 26)
++		out = self.settle(40, both(dc1=100, dc2=0))
++		self.assertEqual(out, {P: 0, S: 0})
++
++	def test_lag_on_falling_command_is_not_over_delivery(self):
++		# First-order lag on a steadily falling CCL: measured current is
++		# above the latest command but never above the window maximum.
++		a1 = a2 = 100.0
++		out = self.settle(200, both(dc1=a1, dc2=a2))
++		for i in range(80):
++			rem = max(0, 200 - 2 * 3 * i)
++			out = self.step(rem, both(dc1=a1, dc2=a2))
++			a1 += (out[P] - a1) * 0.5
++			a2 += (out[S] - a2) * 0.5
++			self.assertEqual(self.a.status()['held'], 0)
++
++	def test_gain_error_is_trimmed(self):
++		# Unit 2 delivers 10 % above its command.
++		out = {P: 0, S: 0}
++		for _ in range(40):
++			out = self.step(100, both(dc1=out[P], dc2=out[S] * 1.10))
++		self.assertLessEqual(out[P] + out[S] * 1.10, 100 + OVERDELIVERY_TOL_A)
++
++
++class TestRestrictAndZero(AllocatorTestBase):
++	def test_restrict_scales_down_only(self):
++		self.settle(100, both())
++		self.assertEqual(self.a.restrict(self.t + 1, 30), {P: 35, S: 35})
++		self.assertEqual(self.a.restrict(self.t + 1, 0), {})
++		self.assertEqual(self.a.restrict(self.t + 1, -5), {})
++
++	def test_restrict_respects_lost_reservation(self):
++		self.settle(100, both())
++		self.step(100, [view(P)])
++		self.assertEqual(self.a.restrict(self.t + 1, 30), {P: 20})
++
++	def test_restrict_to_zero(self):
++		self.settle(100, both())
++		self.assertEqual(self.a.restrict(self.t + 1, 1000), {P: 0, S: 0})
++
++	def test_restrict_before_first_cycle(self):
++		self.assertEqual(self.a.restrict(1, 30), {})
++
++	def test_zero_all(self):
++		self.settle(100, both())
++		self.assertEqual(self.a.zero_all(self.t + 1), {P: 0, S: 0})
++
++
++class TestInvariants(unittest.TestCase):
++	""" Property checks: commanded sum <= budget at every cycle, and the sum
++	    of limits that may still be in force <= budget once a transfer had
++	    time to settle. """
++
++	def run_sequence(self, seq, margin=0):
++		a = MultiChargeAllocator(margin_a=margin)
++		t = 0
++		prev = {}
++		history = []
++		connected_before = set()
++		for remainder, v, restrict in seq:
++			t += 3
++			out = a.allocate(t, remainder, v)
++			reappearing = set(x.service for x in v if x.connected) - connected_before
++			connected_before = set(x.service for x in v if x.connected)
++			budget = a.budget_for(remainder)
++			self.assertLessEqual(sum(out.values()), budget, (seq, out))
++			for s, c in out.items():
++				self.assertGreaterEqual(c, 0)
++				self.assertIsInstance(c, int)
++			# Increases only out of free headroom: limits in force within the
++			# settle window never sum above max(budget, previous peak).
++			history.append((t, dict(out)))
++			window = [h for h in history if t - h[0] <= SETTLE_S]
++			services = set(s for h in window for s in h[1])
++			peak = sum(max(h[1].get(s, 0) for h in window) for s in services)
++			if prev and peak > budget:
++				# A reappearing unit is cut from its assumed (unknown) limit,
++				# which is a reduction even if we last wrote it zero.
++				self.assertTrue(all(out.get(s, 0) <= prev.get(s, out.get(s, 0))
++					for s in out if s not in reappearing), (out, prev))
++			if restrict:
++				t += 1
++				changed = a.restrict(t, restrict)
++				for s, c in changed.items():
++					self.assertLessEqual(c, out.get(s, c))
++				out.update(changed)
++				self.assertLessEqual(sum(out.values()), a.budget)
++			prev = out
++		return a
++
++	def test_exhaustive_small_grid(self):
++		remainders = (0, 7, 40, 120, 300)
++		states = [dict(ac1=x, ac2=y, dc1=d1, dc2=d2)
++			for x, y in itertools.product((0, 1), repeat=2)
++			for d1, d2 in ((0, 0), (30, 0), (0, 30))]
++		count = 0
++		for r1, r2 in itertools.product(remainders, repeat=2):
++			for s1, s2 in itertools.product(states[:6], repeat=2):
++				seq = [(r1, both(**s1), 0), (r2, both(**s2), 0), (r2, both(**s2), 5)]
++				self.run_sequence(seq)
++				count += 1
++		self.assertGreater(count, 500)
++
++	def test_random_sequences(self):
++		rnd = random.Random(20261202)
++		for n in range(3000):
++			seq = []
++			for _ in range(rnd.randint(5, 60)):
++				remainder = rnd.choice([None, 0, rnd.uniform(-5, 600), rnd.uniform(0, 120)])
++				vs = []
++				for s in (P, S):
++					if rnd.random() < 0.08:
++						continue  # service missing
++					vs.append(view(s, connected=rnd.random() > 0.05,
++						ac=rnd.choice([0, 1, 1, 1, None]),
++						dc=rnd.choice([None, 0, rnd.uniform(-60, 140)]),
++						bol=rnd.choice([None, rnd.uniform(0, 600)]),
++						ram=rnd.choice([None, 140, rnd.uniform(0, 140)])))
++				seq.append((remainder, vs, rnd.choice([0, 0, rnd.uniform(0, 80)])))
++			self.run_sequence(seq, margin=rnd.choice([0, 5]))
++
++
++if __name__ == '__main__':
++	unittest.main()
+diff --git a/tools/multi-allocation/run-tests.sh b/tools/multi-allocation/run-tests.sh
+new file mode 100755
+index 0000000..22176ab
+--- /dev/null
++++ b/tools/multi-allocation/run-tests.sh
+@@ -0,0 +1,18 @@
++#!/bin/sh
++# Offline test runner. Read-only source, no network, no host D-Bus, devices or credentials.
++# Usage: tools/multi-allocation/run-tests.sh [pattern] [source-root]
++# DVCC_TEST_RUNTIME must hold an extracted python3-gi runtime (see TEST-REPORT.md).
++set -eu
++here=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
++root=${2:-$here}
++runtime=${DVCC_TEST_RUNTIME:-"$HOME/.cache/dvcc-alloc-runtime/root"}
++pattern=${1:-'*_test.py'}
++exec bwrap --unshare-all --die-with-parent --new-session --clearenv \
++  --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
++  --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp \
++  --ro-bind "$root" /work --ro-bind "$runtime" /runtime --chdir /work \
++  --setenv PATH /usr/bin:/bin --setenv HOME /tmp --setenv PYTHONDONTWRITEBYTECODE 1 \
++  --setenv PYTHONPATH /runtime/usr/lib/python3/dist-packages \
++  --setenv LD_LIBRARY_PATH /runtime/usr/lib/x86_64-linux-gnu \
++  --setenv GI_TYPELIB_PATH /runtime/usr/lib/x86_64-linux-gnu/girepository-1.0 \
++  python3 -B -m unittest discover -s tests -p "$pattern"
